@@ -19,3 +19,6 @@ local.properties
 
 # Android Studio local VCS mapping
 /.idea/vcs.xml
+
+# Android Studio Gradle 迁移标记（本地生成）
+/.idea/gradle.xml
