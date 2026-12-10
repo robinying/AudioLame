@@ -13,3 +13,9 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Serena MCP tool data
+.serena/
+
+# Android Studio local VCS mapping
+/.idea/vcs.xml

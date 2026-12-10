@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Preserve JNI entry points and native-to-Kotlin callbacks
+-keep class com.robin.audiolame.SimpleLame { *; }
+-keepclassmembers class com.robin.audiolame.AudioEncoder {
+    public void setProgress(long, long);
+}

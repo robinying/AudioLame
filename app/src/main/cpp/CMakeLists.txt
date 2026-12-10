@@ -14,6 +14,8 @@ project("audiolame")
 # You can define multiple libraries, and CMake builds them for you.
 # Gradle automatically packages shared libraries with your APK.
 
+file(GLOB lamemp3 "${CMAKE_CURRENT_SOURCE_DIR}/lamemp3/*.c")
+
 add_library( # Sets the name of the library.
         audiolame
 
@@ -25,6 +27,19 @@ add_library( # Sets the name of the library.
 
         #lamemp3
         ${lamemp3})
+
+target_include_directories(
+        audiolame
+        PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/lamemp3")
+
+target_compile_definitions(
+        audiolame
+        PRIVATE
+        STDC_HEADERS
+        HAVE_STDINT_H
+        HAVE_INTTYPES_H
+        HAVE_ERRNO_H)
 
 # Searches for a specified prebuilt library and stores the path as a
 # variable. Because CMake includes system libraries in the search path by

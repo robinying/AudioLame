@@ -1,74 +1,194 @@
 #include <jni.h>
+#include <cstdio>
 #include <string>
-#include "lamemp3/lame.h"
-
-#include <android/log.h>
+#include <vector>
 #include <sys/stat.h>
-
-#define LOG_TAG "HMSDK"
-#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
+#include "lamemp3/lame.h"
 
 #define INBUFSIZE 4096
 #define MP3BUFSIZE (int) (1.25 * INBUFSIZE) + 7200
 
+namespace {
+
+void throwJavaException(JNIEnv *env, const char *className, const char *message) {
+    if (env->ExceptionCheck()) {
+        return;
+    }
+    jclass exClass = env->FindClass(className);
+    if (exClass != nullptr) {
+        env->ThrowNew(exClass, message);
+        env->DeleteLocalRef(exClass);
+    }
+}
+
+} // namespace
+
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_robin_audiolame_SimpleLame_convert(JNIEnv *env, jobject type, jobject encoder,
-                                                   jstring jwav_,jstring jmp3_,
-                                                   jint inSampleRate,jint outChannel,
-                                                   jint outSampleRate,jint outBitrate,
-                                                   jint quality) {
-    const char *jwav = env->GetStringUTFChars(jwav_, 0);
-    const char *jmp3 = env->GetStringUTFChars(jmp3_, 0);
+Java_com_robin_audiolame_SimpleLame_convert(JNIEnv *env, jobject /* type */, jobject encoder,
+                                            jstring jwav_, jstring jmp3_,
+                                            jint inSampleRate, jint inChannel, jint outChannel,
+                                            jint outSampleRate, jint outBitrate,
+                                            jint quality) {
+    if (encoder == nullptr || jwav_ == nullptr || jmp3_ == nullptr) {
+        throwJavaException(env, "java/lang/IllegalArgumentException",
+                           "encoder, jwav, and jmp3 must not be null");
+        return;
+    }
+    if ((inChannel != 1 && inChannel != 2) || (outChannel != 1 && outChannel != 2)) {
+        throwJavaException(env, "java/lang/IllegalArgumentException",
+                           "inChannel and outChannel must be 1 or 2");
+        return;
+    }
+    if (inSampleRate <= 0 || outSampleRate <= 0 || outBitrate <= 0) {
+        throwJavaException(env, "java/lang/IllegalArgumentException",
+                           "Sample rates and bitrate must be positive");
+        return;
+    }
 
-    // TODO
-    short int wav_buffer[INBUFSIZE*outChannel];
-    unsigned char mp3_buffer[MP3BUFSIZE];
-//    获取文件大小
-    struct stat st;
-    stat(jwav, &st );
+    const char *jwav = env->GetStringUTFChars(jwav_, nullptr);
+    const char *jmp3 = env->GetStringUTFChars(jmp3_, nullptr);
+    if (jwav == nullptr || jmp3 == nullptr) {
+        if (jwav != nullptr) env->ReleaseStringUTFChars(jwav_, jwav);
+        if (jmp3 != nullptr) env->ReleaseStringUTFChars(jmp3_, jmp3);
+        return;
+    }
+
     jclass cls = env->GetObjectClass(encoder);
+    if (cls == nullptr) {
+        env->ReleaseStringUTFChars(jwav_, jwav);
+        env->ReleaseStringUTFChars(jmp3_, jmp3);
+        return;
+    }
     jmethodID mid = env->GetMethodID(cls, "setProgress", "(JJ)V");
+    env->DeleteLocalRef(cls);
+    if (mid == nullptr) {
+        env->ReleaseStringUTFChars(jwav_, jwav);
+        env->ReleaseStringUTFChars(jmp3_, jmp3);
+        return;
+    }
 
+    struct stat st {};
+    jlong fileSize = (stat(jwav, &st) == 0 && st.st_size > 0) ? static_cast<jlong>(st.st_size) : 0;
 
+    FILE *fwav = fopen(jwav, "rb");
+    FILE *fmp3 = fopen(jmp3, "wb");
+    if (fwav == nullptr || fmp3 == nullptr) {
+        if (fwav != nullptr) fclose(fwav);
+        if (fmp3 != nullptr) fclose(fmp3);
+        env->ReleaseStringUTFChars(jwav_, jwav);
+        env->ReleaseStringUTFChars(jmp3_, jmp3);
+        throwJavaException(env, "java/io/IOException", "Failed to open PCM or MP3 file");
+        return;
+    }
 
-    FILE* fwav = fopen(jwav,"rb");
-    FILE* fmp3 = fopen(jmp3,"wb");
-    lame_t lameConvert =  lame_init();
+    lame_t lameConvert = lame_init();
+    if (lameConvert == nullptr) {
+        fclose(fwav);
+        fclose(fmp3);
+        env->ReleaseStringUTFChars(jwav_, jwav);
+        env->ReleaseStringUTFChars(jmp3_, jmp3);
+        throwJavaException(env, "java/lang/IllegalStateException", "lame_init failed");
+        return;
+    }
 
-    lame_set_in_samplerate(lameConvert , inSampleRate);
+    lame_set_in_samplerate(lameConvert, inSampleRate);
     lame_set_out_samplerate(lameConvert, outSampleRate);
-    lame_set_num_channels(lameConvert,outChannel);
-//    lame_set_VBR(lameConvert,vbr_mtrh);
-//    lame_set_VBR_mean_bitrate_kbps(lameConvert,outBitrate);
-    lame_set_brate(lameConvert,outBitrate);
+    const int lameChannels = (inChannel == 2 || outChannel == 2) ? 2 : 1;
+    lame_set_num_channels(lameConvert, lameChannels);
+    if (outChannel == 1) {
+        lame_set_mode(lameConvert, MONO);
+    }
+    lame_set_brate(lameConvert, outBitrate);
     lame_set_quality(lameConvert, quality);
-    lame_init_params(lameConvert);
 
+    if (lame_init_params(lameConvert) < 0) {
+        lame_close(lameConvert);
+        fclose(fwav);
+        fclose(fmp3);
+        env->ReleaseStringUTFChars(jwav_, jwav);
+        env->ReleaseStringUTFChars(jmp3_, jmp3);
+        throwJavaException(env, "java/lang/IllegalArgumentException", "lame_init_params failed");
+        return;
+    }
 
-    int read ; int write;
-    long total=0;
-    do{
-        read = (int) fread(wav_buffer, sizeof(short int) * outChannel, INBUFSIZE, fwav);
-        total +=  read* sizeof(short int)*outChannel;
-        env->CallVoidMethod(encoder,mid,(long)st.st_size,total);
-        if(read!=0){
-            if (outChannel == 2){
-                write = lame_encode_buffer_interleaved(lameConvert,wav_buffer,read,mp3_buffer,MP3BUFSIZE);
-            }else{
-                write = lame_encode_buffer(lameConvert,wav_buffer,wav_buffer,read,mp3_buffer,MP3BUFSIZE);
-            }
-        } else{
-            write = lame_encode_flush(lameConvert,mp3_buffer,MP3BUFSIZE);
+    std::vector<short int> wavBuffer(static_cast<size_t>(INBUFSIZE) * static_cast<size_t>(inChannel));
+    std::vector<unsigned char> mp3Buffer(MP3BUFSIZE);
+
+    size_t read = 0;
+    jlong total = 0;
+    bool failed = false;
+    const char *errorMessage = nullptr;
+
+    do {
+        read = fread(wavBuffer.data(),
+                     sizeof(short int) * static_cast<size_t>(inChannel),
+                     INBUFSIZE,
+                     fwav);
+        if (ferror(fwav)) {
+            failed = true;
+            errorMessage = "Failed reading PCM input file";
+            break;
         }
-        fwrite(mp3_buffer, sizeof(unsigned char), (size_t) write, fmp3);
-    }while (read!=0);
-    lame_mp3_tags_fid(lameConvert,fmp3);
+
+        total += static_cast<jlong>(read) * static_cast<jlong>(sizeof(short int) * inChannel);
+        env->CallVoidMethod(encoder, mid, fileSize, total);
+        if (env->ExceptionCheck()) {
+            failed = true;
+            break;
+        }
+
+        int write = 0;
+        if (read != 0) {
+            if (inChannel == 2) {
+                write = lame_encode_buffer_interleaved(
+                        lameConvert,
+                        wavBuffer.data(),
+                        static_cast<int>(read),
+                        mp3Buffer.data(),
+                        MP3BUFSIZE);
+            } else {
+                write = lame_encode_buffer(
+                        lameConvert,
+                        wavBuffer.data(),
+                        wavBuffer.data(),
+                        static_cast<int>(read),
+                        mp3Buffer.data(),
+                        MP3BUFSIZE);
+            }
+        } else {
+            write = lame_encode_flush(lameConvert, mp3Buffer.data(), MP3BUFSIZE);
+        }
+
+        if (write < 0) {
+            failed = true;
+            errorMessage = "LAME encoding failed";
+            break;
+        }
+        if (write > 0) {
+            size_t written = fwrite(mp3Buffer.data(),
+                                    sizeof(unsigned char),
+                                    static_cast<size_t>(write),
+                                    fmp3);
+            if (written != static_cast<size_t>(write) || ferror(fmp3)) {
+                failed = true;
+                errorMessage = "Failed writing MP3 output file";
+                break;
+            }
+        }
+    } while (read != 0);
+
+    if (!failed) {
+        lame_mp3_tags_fid(lameConvert, fmp3);
+    }
+
     lame_close(lameConvert);
     fclose(fwav);
     fclose(fmp3);
-
-
     env->ReleaseStringUTFChars(jwav_, jwav);
     env->ReleaseStringUTFChars(jmp3_, jmp3);
+
+    if (failed && !env->ExceptionCheck() && errorMessage != nullptr) {
+        throwJavaException(env, "java/lang/RuntimeException", errorMessage);
+    }
 }

@@ -3,22 +3,38 @@ package com.robin.audiolame
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
-import java.io.*
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
+import kotlin.math.min
 
+class AudioEncoder @JvmOverloads constructor(
+    private val tempDir: File? = null
+) {
+    private val audioThread: HandlerThread = HandlerThread("AudioEncoder").apply { start() }
+    private val audioHandler: Handler = Handler(audioThread.looper)
 
-class AudioEncoder {
-    private val audioHandler: Handler
-    private val audioThread: HandlerThread
+    @Volatile
     private var encoderListener: OnAudioEncoderListener? = null
+
+    @Volatile
+    private var released = false
+
+    @Volatile
+    private var decoderHolder: AudioHolderBean? = null
+
     fun setEncoderListener(encoderListener: OnAudioEncoderListener?) {
         this.encoderListener = encoderListener
     }
 
     fun start(path: String, list: List<AudioHolderBean>) {
+        if (released) {
+            encoderListener?.onError(IllegalStateException("AudioEncoder has been released"))
+            return
+        }
         audioHandler.post(Runnable { encoders(path, list) })
     }
 
@@ -27,289 +43,308 @@ class AudioEncoder {
         start(path, list)
     }
 
-    private var audioTrackIndex = 0
-    private var decoderHolder: AudioHolderBean? = null
+    /**
+     * 释放后台线程与回调监听，避免生命周期泄漏。
+     */
+    fun release() {
+        released = true
+        encoderListener = null
+        audioHandler.removeCallbacksAndMessages(null)
+        audioThread.quitSafely()
+    }
 
     /**
      * 进行解码和拼接
      */
     private fun encoders(path: String, list: List<AudioHolderBean>) {
-        val file = File(path)
-        if (file.exists()) {
-            file.delete()
-        }
-        //统一采样率，比特率和声道
-        var bitRate: Int = list[0].bitRate
-        var sampleRate: Int = list[0].sampleRate
-        var channelCount: Int = list[0].channelCount
-        if (list.size != 1) {
-            for (holder in list) {
-                bitRate = Math.min(bitRate, holder.bitRate)
-                sampleRate = Math.min(sampleRate, holder.sampleRate)
-                channelCount = Math.min(channelCount, holder.channelCount)
+        val tempFiles = mutableListOf<File>()
+        try {
+            if (path.isBlank()) {
+                throw IllegalArgumentException("Output path must not be blank")
             }
-            sampleRate = format(sampleRate, SampleRates)
-            bitRate = if (sampleRate >= SampleRates[2]) {
-                format(bitRate, Mpeg1BitRates)
-            } else if (sampleRate <= SampleRates[6]) {
-                format(bitRate, Mpeg25BitRates)
-            } else {
-                format(bitRate, Mpeg2BitRates)
+            if (list.isEmpty()) {
+                throw IllegalArgumentException("Audio list must not be empty")
             }
-        }
 
-        //临时用的pcm文件
-        val pcm =
-            Environment.getExternalStorageDirectory().absolutePath + "/robin/" + System.currentTimeMillis() + ".pcm"
-        val mp3s: MutableList<String> = ArrayList()
-        //总时长，用来计算进度用的
-        var duration: Long = 0
-        for (holder in list) {
-            //只有1个音频的时候直接转mp3
-            var mp3: String
-            if (list.size == 1) {
-                mp3 = path
-                decoderHolder = null
-            } else {
-                decoderHolder = holder
-                mp3 =
-                    Environment.getExternalStorageDirectory().absolutePath + "/robin/" + System.currentTimeMillis() + ".mp3"
+            val outputFile = File(path)
+            outputFile.parentFile?.mkdirs()
+            if (outputFile.exists() && !outputFile.delete()) {
+                throw IllegalStateException("Failed to delete existing output file: $path")
             }
-            //将音频解码成pcm文件
-            duration += decoderPCM(holder, pcm)
-            //把pcm文件转成mp3
+
+            val workBaseDir = tempDir ?: outputFile.parentFile ?: File(System.getProperty("java.io.tmpdir") ?: ".")
+            val workDir = File(workBaseDir, "audiolame_tmp").apply { mkdirs() }
+
+            // 统一采样率，比特率和声道
+            var bitRate: Int = list[0].bitRate
+            var sampleRate: Int = list[0].sampleRate
+            var channelCount: Int = list[0].channelCount
+            if (list.size != 1) {
+                for (holder in list) {
+                    bitRate = min(bitRate, holder.bitRate)
+                    sampleRate = min(sampleRate, holder.sampleRate)
+                    channelCount = min(channelCount, holder.channelCount)
+                }
+                sampleRate = format(sampleRate, SampleRates)
+                bitRate = if (sampleRate >= SampleRates[2]) {
+                    format(bitRate, Mpeg1BitRates)
+                } else if (sampleRate <= SampleRates[6]) {
+                    format(bitRate, Mpeg25BitRates)
+                } else {
+                    format(bitRate, Mpeg2BitRates)
+                }
+            }
+
+            val pcmFile = File(workDir, "encode_${System.nanoTime()}.pcm")
+            tempFiles.add(pcmFile)
+            val pcm = pcmFile.absolutePath
+
+            val mp3s = ArrayList<String>(list.size)
+            // 总时长，用来计算进度
+            var duration: Long = 0
+            for ((index, holder) in list.withIndex()) {
+                val mp3: String
+                if (list.size == 1) {
+                    mp3 = path
+                    decoderHolder = null
+                } else {
+                    decoderHolder = holder
+                    val segFile = File(workDir, "seg_${index}_${System.nanoTime()}.mp3")
+                    tempFiles.add(segFile)
+                    mp3 = segFile.absolutePath
+                }
+
+                // 将音频解码成pcm文件
+                duration += decoderPCM(holder, pcm)
+                // 把pcm文件转成mp3
+                val inChannels = if (holder.channelCount in 1..2) holder.channelCount else channelCount
+                SimpleLame.convert(
+                    this, pcm, mp3, holder.sampleRate,
+                    inChannels, channelCount, sampleRate, bitRate,
+                    1
+                )
+                mp3s.add(mp3)
+            }
+
+            // 只有一个音频就完成操作
+            if (list.size == 1) {
+                encoderListener?.onOver(path)
+                return
+            }
+
+            decoderHolder = null
+            if (pcmFile.exists()) {
+                pcmFile.delete()
+            }
+
+            var total: Long = 0
+            FileOutputStream(pcmFile).use { pcmos ->
+                for (mp3 in mp3s) {
+                    total += encoderMP3(mp3, pcmos, total, duration)
+                }
+                pcmos.flush()
+            }
+
+            // 把拼接后的pcm文件转成mp3
             SimpleLame.convert(
-                this, pcm, mp3, holder.sampleRate,
-                channelCount, sampleRate, bitRate,
+                this, pcm, path, sampleRate,
+                channelCount, channelCount, sampleRate, bitRate,
                 1
             )
-            mp3s.add(mp3)
-        }
-        //只有一个音频就完成操作
-        if (list.size == 1) {
-            if (encoderListener != null) {
-                encoderListener!!.onOver(path)
+            encoderListener?.onOver(path)
+        } catch (e: Exception) {
+            encoderListener?.onError(e)
+        } finally {
+            decoderHolder = null
+            for (tempFile in tempFiles) {
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
             }
-            return
-        }
-        //以下可换成其他代码，比如用MediaCodec转成aac，因为采样率,比特率和声道都是一样的文件
-        decoderHolder = null
-        val f = File(pcm)
-        if (f.exists()) {
-            f.delete()
-        }
-        var pcmos: OutputStream? = null
-        try {
-            pcmos = FileOutputStream(pcm)
-        } catch (e: FileNotFoundException) {
-            e.printStackTrace()
-        }
-        //文件总大小
-        var total: Long = 0
-        for (mp3 in mp3s) {
-            //将mp3转成pcm文件返回转换数据的大小
-            total += encoderMP3(mp3, pcmos, total, duration)
-        }
-        try {
-            pcmos?.flush()
-            pcmos?.close()
-        } catch (e: IOException) {
-            e.printStackTrace()
-        }
-        //把pcm文件转成mp3
-        SimpleLame.convert(
-            this, pcm, path, sampleRate,
-            channelCount, sampleRate, bitRate,
-            1
-        )
-        if (encoderListener != null) {
-            encoderListener!!.onOver(path)
         }
     }
 
     /**
-     * 进行解码
+     * 将音频裁剪并解码为 PCM
      */
     private fun decoderPCM(holder: AudioHolderBean, pcm: String): Long {
-        val startTime = (holder.start * 1000 * 1000) as Long
-        val endTime = (holder.end * 1000 * 1000) as Long
-        //初始化MediaExtractor和MediaCodec
-        val audioExtractor = MediaExtractor()
-        var audioDecoder: MediaCodec? = null
-        try {
-            audioExtractor.setDataSource(holder.file!!)
-            for (i in 0 until audioExtractor.trackCount) {
-                val format = audioExtractor.getTrackFormat(i)
-                val mime = format.getString(MediaFormat.KEY_MIME)
-                if (mime!!.startsWith(AUDIO)) {
-                    audioExtractor.selectTrack(i)
-                    audioTrackIndex = i
-                    if (startTime != 0L) {
-                        audioExtractor.seekTo(startTime, audioTrackIndex)
-                    }
-                    audioDecoder = MediaCodec.createDecoderByType(mime)
-                    audioDecoder.configure(format, null, null, 0)
-                    audioDecoder.start()
-                    break
-                }
-            }
-        } catch (e: IOException) {
-            e.printStackTrace()
+        val sourceFile = holder.file
+            ?: throw IllegalArgumentException("AudioHolderBean.file must not be null")
+        val startTime = (holder.start * 1_000_000.0).toLong()
+        val endTime = (holder.end * 1_000_000.0).toLong()
+        if (startTime < 0L || endTime <= startTime) {
+            throw IllegalArgumentException("Invalid time range: start=${holder.start}, end=${holder.end}")
         }
-        val f = File(pcm)
-        if (f.exists()) {
-            f.delete()
-        }
-        //pcm文件
-        var pcmos: OutputStream? = null
-        try {
-            pcmos = FileOutputStream(f)
-        } catch (e: FileNotFoundException) {
-            e.printStackTrace()
-        }
-        //这段音频的时长
         val duration = endTime - startTime
-        val info = MediaCodec.BufferInfo()
-        while (true) {
-            extractorInputBuffer(audioExtractor, audioDecoder)
-            val outIndex = audioDecoder!!.dequeueOutputBuffer(info, 50000)
-            if (outIndex >= 0) {
-                val data: ByteBuffer? = audioDecoder.getOutputBuffer(outIndex)
-                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                    info.size = 0
-                }
-                if (info.size != 0) {
-                    //判断解码出来的数据是否在截取的范围内
-                    if (info.presentationTimeUs >= startTime && info.presentationTimeUs <= endTime) {
-                        val bytes = ByteArray(data!!.remaining())
-                        data.get(bytes, 0, bytes.size)
-                        data.clear()
-                        //写入pcm文件
-                        try {
-                            pcmos?.write(bytes)
-                        } catch (e: IOException) {
-                            e.printStackTrace()
-                        }
-                        //进度条
-                        if (encoderListener != null) {
-                            val progress = ((info.presentationTimeUs - startTime) * 50 / duration).toInt()
-                            if (decoderHolder == null) {
-                                encoderListener!!.onEncoder(progress)
-                            } else {
-                                encoderListener!!.onDecoder(decoderHolder, progress)
-                            }
-                        }
+
+        val pcmFile = File(pcm)
+        pcmFile.parentFile?.mkdirs()
+        if (pcmFile.exists()) {
+            pcmFile.delete()
+        }
+
+        FileOutputStream(pcmFile).use { pcmos ->
+            decodeAudioToPcm(
+                sourcePath = sourceFile,
+                pcmos = pcmos,
+                seekToUs = startTime,
+                endTimeUs = endTime
+            ) { presentationTimeUs ->
+                val listener = encoderListener
+                if (listener != null && duration > 0L) {
+                    val progress = ((presentationTimeUs - startTime) * 50 / duration)
+                        .toInt()
+                        .coerceIn(0, 50)
+                    val currentHolder = decoderHolder
+                    if (currentHolder == null) {
+                        listener.onEncoder(progress)
+                    } else {
+                        listener.onDecoder(currentHolder, progress)
                     }
                 }
-                audioDecoder.releaseOutputBuffer(outIndex, false)
-                //超过截取时间结束解码
-                if (info.presentationTimeUs >= endTime) {
-                    break
-                }
             }
-            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                break
-            }
+            pcmos.flush()
         }
-        try {
-            pcmos?.flush()
-            pcmos?.close()
-        } catch (e: IOException) {
-            e.printStackTrace()
-        }
-        audioDecoder.stop()
-        audioDecoder.release()
-        audioExtractor.release()
         return duration
     }
 
     /**
      * mp3转pcm
      */
-    private fun encoderMP3(mp3: String, pcmos: OutputStream?, startTime: Long, duration: Long): Long {
-        var d: Long = 0
+    private fun encoderMP3(mp3: String, pcmos: OutputStream, startTime: Long, duration: Long): Long {
+        return decodeAudioToPcm(
+            sourcePath = mp3,
+            pcmos = pcmos,
+            seekToUs = 0L,
+            endTimeUs = Long.MAX_VALUE
+        ) { presentationTimeUs ->
+            val listener = encoderListener
+            if (listener != null && duration > 0L) {
+                val progress = ((presentationTimeUs + startTime) * 50 / duration)
+                    .toInt()
+                    .coerceIn(0, 50)
+                listener.onEncoder(progress)
+            }
+        }
+    }
+
+    private fun decodeAudioToPcm(
+        sourcePath: String,
+        pcmos: OutputStream,
+        seekToUs: Long,
+        endTimeUs: Long,
+        onProgress: (presentationTimeUs: Long) -> Unit
+    ): Long {
         val audioExtractor = MediaExtractor()
         var audioDecoder: MediaCodec? = null
+        var trackDurationUs = 0L
         try {
-            audioExtractor.setDataSource(mp3)
+            audioExtractor.setDataSource(sourcePath)
+            var selected = false
             for (i in 0 until audioExtractor.trackCount) {
                 val format = audioExtractor.getTrackFormat(i)
                 val mime = format.getString(MediaFormat.KEY_MIME)
-                if (mime!!.startsWith(AUDIO)) {
-                    d = format.getLong(MediaFormat.KEY_DURATION)
+                if (mime != null && mime.startsWith(AUDIO)) {
+                    if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                        trackDurationUs = format.getLong(MediaFormat.KEY_DURATION)
+                    }
                     audioExtractor.selectTrack(i)
-                    audioDecoder = MediaCodec.createDecoderByType(mime)
-                    audioDecoder.configure(format, null, null, 0)
-                    audioDecoder.start()
+                    if (seekToUs > 0L) {
+                        audioExtractor.seekTo(seekToUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    }
+                    val decoder = MediaCodec.createDecoderByType(mime)
+                    decoder.configure(format, null, null, 0)
+                    decoder.start()
+                    audioDecoder = decoder
+                    selected = true
                     break
                 }
             }
-        } catch (e: IOException) {
-            e.printStackTrace()
-        }
-        val info = MediaCodec.BufferInfo()
-        while (true) {
-            extractorInputBuffer(audioExtractor, audioDecoder)
-            val outIndex = audioDecoder!!.dequeueOutputBuffer(info, 50000)
-            if (outIndex >= 0) {
-                val data: ByteBuffer? = audioDecoder.getOutputBuffer(outIndex)
-                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                    info.size = 0
+            if (!selected || audioDecoder == null) {
+                throw IllegalStateException("No audio track found in $sourcePath")
+            }
+
+            val decoder = audioDecoder
+            val info = MediaCodec.BufferInfo()
+            var inputSawEos = false
+            while (true) {
+                if (!inputSawEos) {
+                    inputSawEos = extractorInputBuffer(audioExtractor, decoder)
                 }
-                if (info.size != 0) {
-                    val bytes = ByteArray(data!!.remaining())
-                    data.get(bytes, 0, bytes.size)
-                    data.clear()
+                val outIndex = decoder.dequeueOutputBuffer(info, CODEC_TIMEOUT_US)
+                if (outIndex >= 0) {
+                    var reachedEndTime = false
                     try {
-                        pcmos?.write(bytes)
-                    } catch (e: IOException) {
-                        e.printStackTrace()
+                        val data: ByteBuffer? = decoder.getOutputBuffer(outIndex)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                            info.size = 0
+                        }
+                        if (info.size > 0 && data != null) {
+                            val inRange = info.presentationTimeUs >= seekToUs && info.presentationTimeUs <= endTimeUs
+                            if (inRange) {
+                                data.position(info.offset)
+                                data.limit(info.offset + info.size)
+                                val bytes = ByteArray(info.size)
+                                data.get(bytes)
+                                pcmos.write(bytes)
+                                onProgress(info.presentationTimeUs)
+                            }
+                        }
+                        if (endTimeUs != Long.MAX_VALUE && info.presentationTimeUs >= endTimeUs) {
+                            reachedEndTime = true
+                        }
+                    } finally {
+                        decoder.releaseOutputBuffer(outIndex, false)
                     }
-                    if (encoderListener != null) {
-                        val progress = ((info.presentationTimeUs + startTime) * 50 / duration).toInt()
-                        encoderListener!!.onEncoder(progress)
+                    if (reachedEndTime || (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0)) {
+                        break
                     }
                 }
-                audioDecoder.releaseOutputBuffer(outIndex, false)
             }
-            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                break
+        } finally {
+            try {
+                audioDecoder?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                audioDecoder?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                audioExtractor.release()
+            } catch (_: Exception) {
             }
         }
-        audioDecoder.stop()
-        audioDecoder.release()
-        audioExtractor.release()
-        return d
+        return trackDurationUs
     }
 
-    private fun extractorInputBuffer(mediaExtractor: MediaExtractor, mediaCodec: MediaCodec?) {
-        val inputIndex = mediaCodec!!.dequeueInputBuffer(50000)
-        if (inputIndex >= 0) {
-            val inputBuffer: ByteBuffer? = mediaCodec.getInputBuffer(inputIndex)
-            val sampleTime = mediaExtractor.sampleTime
-            inputBuffer?.let {
-                val sampleSize = mediaExtractor.readSampleData(it, 0)
-                if (mediaExtractor.advance()) {
-                    mediaCodec.queueInputBuffer(inputIndex, 0, sampleSize, sampleTime, 0)
-                } else {
-                    if (sampleSize > 0) {
-                        mediaCodec.queueInputBuffer(
-                            inputIndex,
-                            0,
-                            sampleSize,
-                            sampleTime,
-                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                        )
-                    } else {
-                        mediaCodec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    }
-                }
-            }
-
+    private fun extractorInputBuffer(mediaExtractor: MediaExtractor, mediaCodec: MediaCodec): Boolean {
+        val inputIndex = mediaCodec.dequeueInputBuffer(CODEC_TIMEOUT_US)
+        if (inputIndex < 0) {
+            return false
+        }
+        val inputBuffer: ByteBuffer = mediaCodec.getInputBuffer(inputIndex) ?: return false
+        val sampleTime = mediaExtractor.sampleTime
+        val sampleSize = mediaExtractor.readSampleData(inputBuffer, 0)
+        return if (sampleSize >= 0 && mediaExtractor.advance()) {
+            mediaCodec.queueInputBuffer(inputIndex, 0, sampleSize, sampleTime, 0)
+            false
+        } else {
+            val validSize = if (sampleSize > 0) sampleSize else 0
+            val pts = if (sampleTime >= 0) sampleTime else 0L
+            mediaCodec.queueInputBuffer(
+                inputIndex,
+                0,
+                validSize,
+                pts,
+                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+            )
+            true
         }
     }
 
     private fun format(f: Int, fs: IntArray): Int {
+        if (fs.isEmpty()) return -1
         if (f >= fs[0]) {
             return fs[0]
         } else if (f <= fs[fs.size - 1]) {
@@ -328,13 +363,14 @@ class AudioEncoder {
      * jni回调的进度条函数，进度条以解码占50，pcm转mp3占50
      */
     fun setProgress(size: Long, total: Long) {
-        if (encoderListener != null) {
-            val progress = 50 + (total * 50 / size).toInt()
-            if (decoderHolder == null) {
-                encoderListener!!.onEncoder(progress)
-            } else {
-                encoderListener!!.onDecoder(decoderHolder, progress)
-            }
+        if (size <= 0L) return
+        val listener = encoderListener ?: return
+        val progress = (50 + (total * 50 / size).toInt()).coerceIn(50, 100)
+        val currentHolder = decoderHolder
+        if (currentHolder == null) {
+            listener.onEncoder(progress)
+        } else {
+            listener.onDecoder(currentHolder, progress)
         }
     }
 
@@ -342,19 +378,15 @@ class AudioEncoder {
         fun onDecoder(decoderHolder: AudioHolderBean?, progress: Int)
         fun onEncoder(progress: Int)
         fun onOver(path: String?)
+        fun onError(e: Exception) {}
     }
 
     companion object {
         private const val AUDIO = "audio/"
+        private const val CODEC_TIMEOUT_US = 50_000L
         private val SampleRates = intArrayOf(48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000)
         private val Mpeg1BitRates = intArrayOf(320, 256, 224, 192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32)
         private val Mpeg2BitRates = intArrayOf(160, 144, 128, 112, 96, 80, 64, 56, 48, 40, 32, 24, 16, 8)
         private val Mpeg25BitRates = intArrayOf(64, 56, 48, 40, 32, 24, 16, 8)
-    }
-
-    init {
-        audioThread = HandlerThread("AudioEncoder")
-        audioThread.start()
-        audioHandler = Handler(audioThread.looper)
     }
 }
